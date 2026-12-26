@@ -13,6 +13,48 @@ from scoring.scoring_engine import (
 )
 
 
+def autosave_score(event_id, hole_number, player_id, score_key):
+    """Save an individual score to PostgreSQL before Streamlit reruns."""
+    score_value = st.session_state.get(score_key)
+    if score_value is None:
+        return
+
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT status FROM events WHERE id = %s",
+                (int(event_id),)
+            )
+            event_row = cursor.fetchone()
+            if not event_row or str(event_row[0]).upper() != "LIVE":
+                raise RuntimeError("This event is no longer accepting score edits.")
+
+            cursor.execute(
+                """
+                INSERT INTO hole_scores
+                    (event_id, player_id, hole_number, gross_score)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (event_id, player_id, hole_number)
+                DO UPDATE SET
+                    gross_score = EXCLUDED.gross_score,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (int(event_id), int(player_id), int(hole_number), int(score_value))
+            )
+        connection.commit()
+        st.session_state[f"autosave_status_{event_id}"] = (
+            f"Saved • Hole {int(hole_number)}"
+        )
+        st.session_state.pop(f"autosave_error_{event_id}", None)
+    except Exception as error:
+        connection.rollback()
+        st.session_state[f"autosave_error_{event_id}"] = str(error)
+        raise
+    finally:
+        connection.close()
+
+
 # ============================================================
 # PAGE CONFIG
 # ============================================================
@@ -1225,8 +1267,18 @@ st.divider()
 st.subheader("🏌️ Scores")
 
 st.caption(
-    "Adjust each player's gross score."
+    "Scores are automatically saved to the server whenever you change a player's score."
 )
+
+autosave_error = st.session_state.get(f"autosave_error_{event_id}")
+autosave_status = st.session_state.get(f"autosave_status_{event_id}")
+if autosave_error:
+    st.error(
+        "⚠️ Automatic save failed. Keep this page open and try changing the score again. "
+        f"Details: {autosave_error}"
+    )
+elif autosave_status:
+    st.caption(f"☁️ {autosave_status}")
 
 
 entered_scores = {}
@@ -1317,7 +1369,14 @@ for player in group_players:
             ]
         ),
         step=1,
-        key=score_key
+        key=score_key,
+        on_change=autosave_score,
+        args=(
+            int(event_id),
+            int(current_hole),
+            int(player_id),
+            score_key
+        )
     )
 
 
